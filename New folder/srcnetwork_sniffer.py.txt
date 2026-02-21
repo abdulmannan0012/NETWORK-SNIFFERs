@@ -1,0 +1,164 @@
+import threading
+from datetime import datetime
+from scapy.all import sniff, IP, TCP, UDP, DNS, DNSQR, Raw
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import pandas as pd
+
+sniffing = False
+all_packets = []
+
+# ---------------- FILTER LOGIC ----------------
+def apply_filter(pkt, flt):
+    if not flt:
+        return True
+
+    flt = flt.lower().strip()
+
+    proto = pkt["proto"].lower()
+
+    if flt in ["tcp", "udp", "dns", "http"]:
+        return flt == proto
+
+    if flt.startswith("port"):
+        try:
+            p = int(flt.split()[1])
+            return pkt["sport"] == p or pkt["dport"] == p
+        except:
+            return False
+
+    if flt.startswith("src"):
+        return flt.split()[1] == pkt["src"]
+
+    if flt.startswith("dst"):
+        return flt.split()[1] == pkt["dst"]
+
+    return True
+
+# ---------------- GUI UPDATE ----------------
+def refresh_table():
+    tree.delete(*tree.get_children())
+
+    flt = filter_entry.get().strip()
+
+    for pkt in all_packets:
+        if apply_filter(pkt, flt):
+            tree.insert("", "end", values=(
+                pkt["time"], pkt["src"], pkt["dst"],
+                pkt["proto"], pkt["sport"], pkt["dport"], pkt["info"]
+            ))
+
+# ---------------- PACKET HANDLER ----------------
+def packet_handler(packet):
+    if not sniffing or not packet.haslayer(IP):
+        return
+
+    proto = "OTHER"
+    sport = dport = "-"
+    info = ""
+
+    if packet.haslayer(TCP):
+        proto = "TCP"
+        sport, dport = packet[TCP].sport, packet[TCP].dport
+
+    elif packet.haslayer(UDP):
+        proto = "UDP"
+        sport, dport = packet[UDP].sport, packet[UDP].dport
+
+    if packet.haslayer(DNS) and packet.haslayer(DNSQR):
+        proto = "DNS"
+        info = packet[DNSQR].qname.decode(errors="ignore")
+
+    if packet.haslayer(Raw) and b"HTTP" in packet[Raw].load:
+        proto = "HTTP"
+        info = "HTTP Data"
+
+    pkt_data = {
+        "time": datetime.now().strftime("%H:%M:%S"),
+        "src": packet[IP].src,
+        "dst": packet[IP].dst,
+        "proto": proto,
+        "sport": sport,
+        "dport": dport,
+        "info": info
+    }
+
+    all_packets.append(pkt_data)
+    root.after(0, refresh_table)
+
+# ---------------- CONTROLS ----------------
+def start_sniff():
+    global sniffing
+    if sniffing:
+        return
+
+    sniffing = True
+    iface = iface_entry.get().strip() or None
+
+    threading.Thread(
+        target=lambda: sniff(prn=packet_handler, iface=iface, store=False),
+        daemon=True
+    ).start()
+
+def stop_sniff():
+    global sniffing
+    sniffing = False
+
+# ---------------- SAVE TO EXCEL ----------------
+def save_to_excel():
+    if not all_packets:
+        messagebox.showwarning("No Data", "No packets to save!")
+        return
+
+    flt = filter_entry.get().strip()
+    filtered = [p for p in all_packets if apply_filter(p, flt)]
+
+    if not filtered:
+        messagebox.showwarning("No Match", "No packets match current filter!")
+        return
+
+    df = pd.DataFrame(filtered)
+
+    filename = filedialog.asksaveasfilename(
+        defaultextension=".xlsx",
+        filetypes=[("Excel Files", "*.xlsx")],
+        initialfile=f"packets_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+    )
+
+    if filename:
+        df.to_excel(filename, index=False)
+        messagebox.showinfo("Saved", f"Saved to:\n{filename}")
+
+# ---------------- GUI ----------------
+root = tk.Tk()
+root.title("🕵️ Networker Sniffing — Wireshark Style")
+root.geometry("1100x600")
+
+top = ttk.Frame(root)
+top.pack(fill="x", padx=10, pady=5)
+
+ttk.Label(top, text="Interface").pack(side="left")
+iface_entry = ttk.Entry(top, width=10)
+iface_entry.insert(0, "wlan0")
+iface_entry.pack(side="left", padx=5)
+
+ttk.Button(top, text="Start", command=start_sniff).pack(side="left", padx=5)
+ttk.Button(top, text="Stop", command=stop_sniff).pack(side="left", padx=5)
+ttk.Button(top, text="Save Excel", command=save_to_excel).pack(side="left", padx=5)
+
+ttk.Label(top, text="Display Filter").pack(side="left", padx=10)
+filter_entry = ttk.Entry(top, width=30)
+filter_entry.pack(side="left")
+filter_entry.bind("<KeyRelease>", lambda e: refresh_table())
+
+# ---------------- TABLE ----------------
+columns = ("Time", "Source", "Destination", "Protocol", "Src Port", "Dst Port", "Info")
+tree = ttk.Treeview(root, columns=columns, show="headings")
+
+for col in columns:
+    tree.heading(col, text=col)
+    tree.column(col, width=120 if col != "Info" else 260)
+
+tree.pack(fill="both", expand=True, padx=10, pady=5)
+
+root.mainloop()
